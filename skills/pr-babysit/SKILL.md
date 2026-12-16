@@ -108,8 +108,8 @@ python3 <skill-directory>/scripts/evaluate.py --repo OWNER/NAME --pr N \
 Repeat `--ignore-check NAME` for check names the project tracks separately
 from CI. The collectors use the caller's `gh` authentication for reads.
 The judge reuses the saved Codex CLI sign-in from `CODEX_HOME` (default
-`~/.codex`). Set `CODEX_API_KEY` or `OPENAI_API_KEY` to use an API key
-instead. The session ignores user configuration and runs from private scratch with a fresh home,
+`~/.codex`) with access to the desktop keyring. Run `codex login` to sign in
+with ChatGPT. The session ignores user configuration and runs from private scratch with a fresh home,
 read-only sandboxing, approvals disabled, and no shell, web search, hooks,
 or configured connectors. Only the CLI's model inference transport needs
 network access. CI judgment uses collected diagnostics and comparisons.

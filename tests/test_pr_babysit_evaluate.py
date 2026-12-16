@@ -35,7 +35,7 @@ class EvaluationTest(unittest.TestCase):
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(checkout)
         self.enterContext(mock.patch.dict(os.environ, TMPDIR=str(tmp_path), GH_TOKEN='github-test-secret',
-                                          GITHUB_TOKEN='second-github-test-secret', CODEX_API_KEY='inference-test-secret',
+                                          GITHUB_TOKEN='second-github-test-secret',
                                           CODEX_HOME=str(tmp_path / 'untrusted-config')))
         self.enterContext(mock.patch.object(evaluate.shutil, 'which', return_value='/fake/codex'))
         observed = self.observed = {
@@ -130,10 +130,9 @@ class EvaluationTest(unittest.TestCase):
         assert 'sandbox_workspace_write.network_access=false' in argv
         assert {'shell_tool', 'apps', 'plugins', 'hooks'} <= {
             value for flag, value in zip(argv, argv[1:]) if flag == '--disable'}
-        assert Path(env['HOME']).parent == cwd and env['HOME'] == env['CODEX_HOME']
-        assert set(env) <= {'PATH', 'LANG', 'SYSTEMROOT', 'WINDIR', 'HOME', 'USERPROFILE', 'CODEX_HOME', 'CODEX_API_KEY',
-                            'TMPDIR', 'TEMP', 'TMP'}
-        assert env['CODEX_API_KEY'] == 'inference-test-secret'
+        assert Path(env['HOME']).parent == cwd
+        assert set(env) <= {'PATH', 'LANG', 'SYSTEMROOT', 'WINDIR', 'HOME', 'USERPROFILE', 'CODEX_HOME',
+                            'TMPDIR', 'TEMP', 'TMP', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'}
         assert 'Check x' in options['input'] and 'Test x failed' in options['input']
         assert '/private/log' not in options['input']
         assert 'github-test-secret' not in options['input']
@@ -163,20 +162,19 @@ class EvaluationTest(unittest.TestCase):
                 assert code == 2 and report['status'] == 'stale'
                 assert report['head'] == HEAD and 'evaluation' not in report
 
-    def test_reuses_saved_codex_home_without_an_api_key(self):
-        os.environ.pop('CODEX_API_KEY', None)
-        os.environ.pop('OPENAI_API_KEY', None)
+    def test_reuses_saved_codex_login_and_keyring_with_other_credentials_present(self):
+        self.enterContext(mock.patch.dict(os.environ, CODEX_API_KEY='unused', OPENAI_API_KEY='unused',
+                                          DBUS_SESSION_BUS_ADDRESS='unix:path=/fixture/bus', XDG_RUNTIME_DIR='/fixture'))
         code, report = self.invoke()
         assert code == 0 and report['status'] == 'evaluated'
         [(argv, cwd, env, _)] = self.judge_calls()
-        assert env['CODEX_HOME'] == os.environ['CODEX_HOME']
+        for key in ('CODEX_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'):
+            assert env[key] == os.environ[key]
         assert Path(env['HOME']).parent == cwd
         assert '--ignore-user-config' in argv and 'cli_auth_credentials_store="auto"' in argv
         assert {'CODEX_API_KEY', 'OPENAI_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN'}.isdisjoint(env)
 
     def test_refuses_saved_codex_home_inside_target(self):
-        os.environ.pop('CODEX_API_KEY', None)
-        os.environ.pop('OPENAI_API_KEY', None)
         os.environ['CODEX_HOME'] = str(self.checkout / '.codex')
         code, report = self.invoke()
         assert code == 2 and 'CODEX_HOME is inside' in report['error']
@@ -240,7 +238,7 @@ class CollectorIntegration(unittest.TestCase):
         checkout.mkdir()
         env = {**os.environ, 'PATH': str(tmp_path) + os.pathsep + os.environ['PATH'],
                'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'TMPDIR': str(tmp_path),
-               'CODEX_API_KEY': 'fixture-key', 'GH_TOKEN': 'fixture-gh-token'}
+               'CODEX_HOME': str(tmp_path / 'codex-home'), 'GH_TOKEN': 'fixture-gh-token'}
 
         def git(*args):
             return subprocess.check_output(['git', *args], cwd=checkout, env=env, text=True).strip()
