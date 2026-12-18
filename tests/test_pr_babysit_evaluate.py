@@ -152,6 +152,35 @@ class EvaluationTest(unittest.TestCase):
             assert row['verdict'] == 'unclassified'
             assert 'Build: no check link' in row['evidence']
 
+    def test_prompt_identifies_exact_expected_ids(self):
+        self.observed['inventory']['checks'].extend([
+            dict(name='Build', link='', attempt=None, bucket='fail'),
+        ])
+        self.observed['inventory']['checks'][0]['aliases'] = [LINK + '?attempt=2']
+        code, report = self.invoke()
+        assert code == 0 and report['status'] == 'evaluated'
+        [(_, _, _, options)] = self.judge_calls()
+        prompt, payload = options['input'].split('\n\n', 1)
+        assert 'Copy each ID verbatim' in prompt
+        assert json.loads(payload)['expected_ids'] == {'comments': ['12'], 'checks': [LINK]}
+
+    def test_check_id_mismatch_explains_missing_and_extra_rows(self):
+        row = dict(id=LINK, verdict='real', evidence='Test failed')
+        for rows, missing, unexpected in (
+                ([], [LINK], []),
+                ([{**row, 'id': 'actions:2'}], [LINK], ['actions:2']),
+                ([row, row], [], [LINK]),
+                ([row, {**row, 'id': 'ci-inventory:2'}], [], ['ci-inventory:2'])):
+            with self.subTest(rows=rows):
+                self.observed['answer']['checks'] = rows
+                self.observed['calls'].clear()
+                code, report = self.invoke()
+                assert code == 2 and report['status'] == 'evaluation-failed'
+                assert 'each observed ID in checks exactly once' in report['error']
+                assert f'missing={json.dumps(missing)}' in report['error']
+                assert f'unexpected or repeated={json.dumps(unexpected)}' in report['error']
+                assert 'evaluation' not in report
+
     def test_discards_judgment_if_pin_changes(self):
         for after in ({'prHead': 'd' * 40}, {'prBaseTip': 'd' * 40}, {'prState': 'CLOSED'},
                       {'dirty': [' M source.c']}):
