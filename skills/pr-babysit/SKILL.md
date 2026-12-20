@@ -92,3 +92,31 @@ CodeRabbit's summary comment to tick its Trigger review box, or with `--request`
 
 `ARGUMENTS.md` beside this file lists the workflow's arguments: read it
 before launching the workflow or reading its argument errors.
+
+## One read-only cycle in Codex CLI
+
+From an existing clean checkout of the PR head, use its project's reviewer
+list and the subset that auto-runs. Pass an empty reviewer list when the
+project uses no review bots. The base branch tip must already be available
+locally. Use a trusted installation of this skill.
+
+```bash
+python3 <skill-directory>/scripts/evaluate.py --repo OWNER/NAME --pr N \
+  --reviewers BOT1,BOT2 --auto-run BOT1
+```
+
+Repeat `--ignore-check NAME` for check names the project tracks separately
+from CI. The collectors use the caller's `gh` authentication for reads.
+The judge reuses the saved Codex CLI sign-in from `CODEX_HOME` (default
+`~/.codex`) with access to the desktop keyring. Run `codex login` to sign in
+with ChatGPT. The session ignores user configuration and runs from private scratch with a fresh home,
+read-only sandboxing, approvals disabled, and no shell, web search, hooks,
+or configured connectors. Only the CLI's model inference transport needs
+network access. CI judgment uses collected diagnostics and comparisons.
+
+The command prints one JSON report with the PR head, GitHub's recorded base,
+the live base tip, and the merge base used for the diff. A changed pin,
+review snapshot, or CI inventory discards the judgment and returns `stale`,
+even when the head commit is unchanged. A trusted human's waiting comment
+returns `human-review-pending` before model judgment. Exit 2 means the
+evaluation failed or became stale. The report is for human review.
