@@ -1,5 +1,6 @@
 """One-cycle orchestration, with sealed collector replies and a fake Codex subprocess."""
 import importlib.util
+import hashlib
 import json
 import os
 import subprocess
@@ -21,6 +22,8 @@ SPEC.loader.exec_module(evaluate)
 
 HEAD, BASE, TIP = 'a' * 40, 'b' * 40, 'c' * 40
 LINK = 'https://github.com/owner/project/actions/runs/1/job/2'
+DIFF = (b'diff --git a/readme b/readme\nnew file mode 100644\nindex 0000000..abc1234\n'
+        b'--- /dev/null\n+++ b/readme\n@@ -0,0 +1 @@\n+change\n')
 
 
 def setUpModule():
@@ -53,16 +56,41 @@ class EvaluationTest(unittest.TestCase):
             'after': {},
             'review_after': {'observedAt': '2026-01-01T00:01:00Z'},
             'ci_after': {'observedAt': '2026-01-01T00:01:00Z'},
+            'diff': DIFF,
+            'diff_after': None,
+            'diff_exit': 0,
+            'diff_meta': dict(url='https://github.com/owner/project/pull/7', state='OPEN',
+                              headRefOid=HEAD, baseRefOid=BASE, baseRefName='main',
+                              changedFiles=1, additions=1, deletions=0),
         }
+
+        real_run = subprocess.run
 
         def run(argv, *, cwd, env, **kwargs):
             observed['calls'].append((argv, cwd, env, kwargs))
             if argv[0] == 'git':
                 if argv[1] == 'rev-parse':
                     value = checkout if '--show-toplevel' in argv else checkout / '.git'
+                elif argv[1] == 'config':
+                    value = ''
+                elif argv[1:] == ['apply', '--numstat']:
+                    assert not cwd.is_relative_to(checkout)
+                    return real_run(argv, cwd=cwd, env=env, **kwargs)
                 else:
-                    value = BASE if argv[1] == 'merge-base' else '+ change'
+                    self.fail(f'unexpected git command {argv}')
                 return subprocess.CompletedProcess(argv, 0, f'{value}\n', '')
+            if argv[0] == 'gh':
+                assert cwd == checkout and env['GH_TOKEN'] == 'github-test-secret'
+                if argv[1] == 'pr':
+                    assert argv == ['gh', 'pr', 'view', '7', '--repo', 'github.com/owner/project', '--json',
+                                    'url,state,headRefOid,baseRefOid,baseRefName,changedFiles,additions,deletions']
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(observed['diff_meta']), '')
+                assert argv == ['gh', 'api', '--hostname', 'github.com', '--method', 'GET',
+                                'repos/owner/project/pulls/7', '-H', 'Accept: application/vnd.github.diff',
+                                '--allow-escape-sequences']
+                count = sum(call[0][:2] == ['gh', 'api'] for call in observed['calls'])
+                raw = observed['diff_after'] if count == 2 and observed['diff_after'] is not None else observed['diff']
+                return subprocess.CompletedProcess(argv, observed['diff_exit'], raw, b'')
             if argv[0] == '/fake/codex':
                 Path(argv[argv.index('-o') + 1]).write_text(json.dumps(observed['answer']), encoding='utf-8')
                 return subprocess.CompletedProcess(argv, 0, '', '')
@@ -117,8 +145,11 @@ class EvaluationTest(unittest.TestCase):
         observed, checkout, invoke = self.observed, self.checkout, self.invoke
         code, report = invoke()
         assert code == 0
-        assert (report['status'], report['head'], report['base'], report['baseTip'], report['mergeBase']) == (
-            'evaluated', HEAD, BASE, TIP, BASE)
+        assert (report['status'], report['head'], report['base'], report['baseTip']) == (
+            'evaluated', HEAD, BASE, TIP)
+        assert 'mergeBase' not in report
+        assert report['diffEvidence'] == dict(source='github-pr-diff', sha256=hashlib.sha256(DIFF).hexdigest(),
+                                              changedFiles=1, additions=1, deletions=0)
         assert report['evaluation'] == observed['answer']
         assert report['bots'] == [{'name': 'copilot'}]
         [(argv, cwd, env, options)] = self.judge_calls()
@@ -136,6 +167,100 @@ class EvaluationTest(unittest.TestCase):
         assert 'Check x' in options['input'] and 'Test x failed' in options['input']
         assert '/private/log' not in options['input']
         assert 'github-test-secret' not in options['input']
+        evidence = json.loads(options['input'].split('\n\n', 1)[1])['evidence']
+        assert evidence['diff'] == DIFF.decode()
+        assert evidence['pin']['diffEvidence'] == report['diffEvidence']
+
+    def test_refuses_unavailable_diff(self):
+        self.observed['diff_exit'] = 1
+        code, report = self.invoke()
+        assert code == 2 and 'GitHub PR diff is unavailable' in report['error']
+        assert not self.judge_calls()
+
+    def test_refuses_missing_incomplete_or_oversized_diff(self):
+        for diff, error in (
+                (b'', 'missing'),
+                (b'{"message":"unexpected JSON"}', 'malformed'),
+                (DIFF[:-3], 'malformed'),
+                (DIFF.replace(b'+1 @@', b'+1,2 @@'), 'malformed'),
+                (DIFF + b'diff --git a/other b/other\n', 'incomplete'),
+                (b'x' * (evaluate.MAX_PROMPT_BYTES + 1), 'input limit'),
+                (DIFF.replace(b'change', b'\xff'), 'non-UTF-8')):
+            with self.subTest(error=error, size=len(diff)):
+                self.observed['diff'] = diff
+                self.observed['calls'].clear()
+                code, report = self.invoke()
+                assert code == 2 and report['status'] == 'evaluation-failed'
+                assert error in report['error']
+                assert 'evaluation' not in report and not self.judge_calls()
+
+    def test_refuses_diff_with_missing_files_or_hunks(self):
+        for update in (dict(changedFiles=2), dict(additions=2), dict(deletions=1)):
+            with self.subTest(update=update):
+                self.observed['diff_meta'].update(changedFiles=1, additions=1, deletions=0)
+                self.observed['diff_meta'].update(update)
+                self.observed['calls'].clear()
+                code, report = self.invoke()
+                assert code == 2 and 'counts do not match' in report['error']
+                assert not self.judge_calls()
+
+    def test_refuses_missing_diff_metadata(self):
+        del self.observed['diff_meta']['changedFiles']
+        code, report = self.invoke()
+        assert code == 2 and 'diff metadata is incomplete' in report['error']
+        assert not self.judge_calls()
+
+    def test_refuses_binary_content_without_text_evidence(self):
+        self.observed['diff'] = (b'diff --git a/icon b/icon\nindex 1111111..2222222 100644\n'
+                                 b'Binary files a/icon and b/icon differ\n')
+        self.observed['diff_meta'].update(additions=0)
+        code, report = self.invoke()
+        assert code == 2 and 'binary changes' in report['error']
+        assert not self.judge_calls()
+
+    def test_refuses_index_only_patch_with_missing_contents(self):
+        self.observed['diff'] = b'diff --git a/icon b/icon\nindex 1111111..2222222 100644\n'
+        self.observed['diff_meta'].update(additions=0)
+        code, report = self.invoke()
+        assert code == 2 and 'file content changes are missing' in report['error']
+        assert not self.judge_calls()
+
+    def test_accepts_confirmed_empty_diff_and_metadata_only_rename(self):
+        for diff, files in ((b'', 0), (b'diff --git a/old b/new\nsimilarity index 100%\n'
+                                      b'rename from old\nrename to new\n', 1),
+                            (b'diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n', 1),
+                            (b'diff --git a/empty b/empty\ndeleted file mode 100644\nindex e69de29..0000000\n', 1),
+                            (b'diff --git a/script b/script\nold mode 100644\nnew mode 100755\n', 1)):
+            with self.subTest(files=files):
+                self.observed['diff'] = diff
+                self.observed['diff_meta'].update(changedFiles=files, additions=0, deletions=0)
+                self.observed['calls'].clear()
+                code, report = self.invoke()
+                assert code == 0 and report['status'] == 'evaluated'
+                assert report['diffEvidence']['changedFiles'] == files
+
+    def test_accepts_file_type_change_counted_as_one_file(self):
+        self.observed['diff'] = (
+            b'diff --git a/foo b/foo\ndeleted file mode 100644\nindex ce01362..0000000\n'
+            b'--- a/foo\n+++ /dev/null\n@@ -1 +0,0 @@\n-hello\n'
+            b'diff --git a/foo b/foo\nnew file mode 120000\nindex 0000000..ba0e162\n'
+            b'--- /dev/null\n+++ b/foo\n@@ -0,0 +1 @@\n+bar\n\\ No newline at end of file\n')
+        self.observed['diff_meta'].update(deletions=1)
+        code, report = self.invoke()
+        assert code == 0 and report['status'] == 'evaluated'
+
+    def test_discards_diff_metadata_for_different_pin(self):
+        self.observed['diff_meta']['headRefOid'] = 'd' * 40
+        code, report = self.invoke()
+        assert code == 2 and report['status'] == 'stale'
+        assert not self.judge_calls()
+
+    def test_discards_judgment_if_diff_changes_on_same_pin(self):
+        self.observed['diff_after'] = DIFF.replace(b'change', b'update')
+        code, report = self.invoke()
+        assert code == 2 and report['status'] == 'stale'
+        assert report['reason'] == 'PR diff evidence changed'
+        assert 'evaluation' not in report and len(self.judge_calls()) == 1
 
     def test_reports_linkless_checks_as_unclassified(self):
         checks = self.observed['inventory']['checks']
@@ -273,9 +398,7 @@ class CollectorIntegration(unittest.TestCase):
             return subprocess.check_output(['git', *args], cwd=checkout, env=env, text=True).strip()
 
         git('init', '-q', '-b', 'fix')
-        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
-            'commit', '-q', '--allow-empty', '-m', 'base')
-        base = git('rev-parse', 'HEAD')
+        base, tip = BASE, TIP  # Neither upstream commit exists in this head-only checkout.
         (checkout / 'readme').write_text('change\n', encoding='utf-8')
         git('add', 'readme')
         git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'change')
@@ -293,7 +416,10 @@ class CollectorIntegration(unittest.TestCase):
     import json
     import sys
     a = sys.argv[1:]
-    if a[:3] == ['pr', 'view', '7']:
+    if a[:3] == ['pr', 'view', '7'] and 'changedFiles' in a[-1]:
+        answer = dict(url='https://github.com/owner/project/pull/7', state='OPEN', headRefOid={head!r},
+                      baseRefOid={base!r}, baseRefName='main', changedFiles=1, additions=1, deletions=0)
+    elif a[:3] == ['pr', 'view', '7']:
         answer = dict(headRefName='fix', headRefOid={head!r}, baseRefOid={base!r}, baseRefName='main',
                       headRepositoryOwner={{'login': 'owner'}}, headRepository={{'name': 'project'}},
                       author={{'login': 'contributor'}}, url='https://github.com/owner/project/pull/7',
@@ -301,7 +427,11 @@ class CollectorIntegration(unittest.TestCase):
     elif a[:3] == ['pr', 'checks', '7']:
         answer = [dict(name='Build', workflow='CI', bucket='pending', link='')]
     elif a == ['api', 'repos/{{owner}}/{{repo}}/git/ref/heads/main']:
-        answer = dict(ref='refs/heads/main', object={{'type': 'commit', 'sha': {base!r}}})
+        answer = dict(ref='refs/heads/main', object={{'type': 'commit', 'sha': {tip!r}}})
+    elif a == ['api', '--hostname', 'github.com', '--method', 'GET', 'repos/owner/project/pulls/7',
+               '-H', 'Accept: application/vnd.github.diff', '--allow-escape-sequences']:
+        sys.stdout.buffer.write({DIFF!r})
+        sys.exit(0)
     elif a[:2] == ['api', 'graphql']:
         assert 'query' in a[3] and 'mutation' not in a[3], a
         answer = {{'data': {{'viewer': {{'login': 'operator'}}, 'repository': {{'pullRequest': {{
@@ -328,13 +458,16 @@ class CollectorIntegration(unittest.TestCase):
     Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(
         dict(summary='Build pending', comments=[], checks=[])))
     """)
-        index = (checkout / '.git/index').read_bytes()
+        for sha in (base, tip):
+            assert subprocess.run(['git', 'cat-file', '-e', sha], cwd=checkout, env=env).returncode != 0
+        before = {p.relative_to(checkout): p.read_bytes() for p in checkout.rglob('*') if p.is_file()}
         result = subprocess.run([sys.executable, str(SCRIPT), '--repo', 'owner/project', '--pr', '7',
                                  '--reviewers', 'copilot'], cwd=checkout, env=env, capture_output=True, text=True)
         assert result.returncode == 0, (result.stdout, result.stderr)
         report = json.loads(result.stdout)
         assert report['status'] == 'evaluated'
         assert report['head'] == head and report['base'] == base
+        assert report['baseTip'] == tip
         assert report['ci']['status'] == 'running'
-        assert (checkout / '.git/index').read_bytes() == index
+        assert {p.relative_to(checkout): p.read_bytes() for p in checkout.rglob('*') if p.is_file()} == before
         assert git('status', '--porcelain') == ''
