@@ -2,8 +2,10 @@
 """Evaluate one PR snapshot with Codex. The fact collectors read GitHub; the judge receives evidence on stdin."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +37,10 @@ VERDICTS = {
 
 
 class Failed(Exception):
+    pass
+
+
+class Stale(Exception):
     pass
 
 
@@ -97,6 +103,77 @@ def disable_git_filters(cwd, env):
     env['GIT_CONFIG_COUNT'] = str(len(settings))
     for i, (key, value) in enumerate(settings):
         env[f'GIT_CONFIG_KEY_{i}'], env[f'GIT_CONFIG_VALUE_{i}'] = key, value
+
+
+def read_pr_diff(args, cwd, env):
+    argv = ['gh', 'api', '--hostname', 'github.com', '--method', 'GET',
+            f'repos/{args.repo}/pulls/{args.pr}', '-H', 'Accept: application/vnd.github.diff',
+            '--allow-escape-sequences']
+    result = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    if result.returncode:
+        raise Failed(f'GitHub PR diff is unavailable (gh exited {result.returncode})')
+    if len(result.stdout) > MAX_PROMPT_BYTES:
+        raise Failed('the GitHub PR diff exceeds the evaluator input limit')
+    return result.stdout
+
+
+def metadata_only(patch):
+    # Git's parser accepts index-only patches, including changes with omitted contents.
+    index = re.search(rb'^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]+)?$', patch, re.M)
+    if index and index[1] != index[2]:
+        empty_blob = b'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
+        old, new = index.groups()
+        return (b'\nnew file mode ' in patch and not old.strip(b'0') and empty_blob.startswith(new)
+                or b'\ndeleted file mode ' in patch and not new.strip(b'0') and empty_blob.startswith(old))
+    return (b'\nold mode ' in patch and b'\nnew mode ' in patch
+            or b'\nsimilarity index 100%\n' in patch and
+            (b'\nrename from ' in patch and b'\nrename to ' in patch
+             or b'\ncopy from ' in patch and b'\ncopy to ' in patch))
+
+
+def pr_diff(args, current, cwd, scratch, env):
+    fields = ('changedFiles', 'additions', 'deletions')
+    meta = json.loads(run(['gh', 'pr', 'view', str(args.pr), '--repo', f'github.com/{args.repo}', '--json',
+                           'url,state,headRefOid,baseRefOid,baseRefName,' + ','.join(fields)], cwd, env))
+    if not isinstance(meta, dict) or any(key not in meta for key in
+                                        (*fields, 'url', 'state', 'headRefOid', 'baseRefOid', 'baseRefName')):
+        raise Failed('GitHub PR diff metadata is incomplete')
+    for key, pinned in (('url', 'prUrl'), ('state', 'prState'), ('headRefOid', 'prHead'),
+                        ('baseRefOid', 'prBase'), ('baseRefName', 'prBaseBranch')):
+        if meta[key] != current[pinned]:
+            raise Stale('PR pin changed while collecting diff evidence')
+    counts = tuple(meta[key] for key in fields)
+    if any(type(n) is not int or n < 0 for n in counts):
+        raise Failed('GitHub PR diff counts are invalid')
+    raw = read_pr_diff(args, cwd, env)
+    if not raw:
+        if any(counts):
+            raise Failed('GitHub PR diff is missing despite nonzero change counts')
+    else:
+        if not raw.startswith(b'diff --git ') or not raw.endswith(b'\n'):
+            raise Failed('GitHub PR diff is incomplete or malformed')
+        # --numstat parses hunks without applying them or needing any Git objects.
+        parsed = subprocess.run(['git', 'apply', '--numstat'], cwd=scratch, env=env, input=raw,
+                                capture_output=True, timeout=120)
+        if parsed.returncode:
+            raise Failed('GitHub PR diff is incomplete or malformed')
+        rows = [line.split(b'\t', 2) for line in parsed.stdout.splitlines()]
+        if any(b'-' in row[:2] for row in rows):
+            raise Failed('GitHub PR diff contains binary changes without textual evidence')
+        paths = {row[2] for row in rows}
+        # A file type change can have separate delete and add patches for the same path.
+        actual = (len(paths), sum(int(row[0]) for row in rows), sum(int(row[1]) for row in rows))
+        patches = raw.split(b'\ndiff --git ')
+        if actual != counts or len(patches) != len(rows):
+            raise Failed('GitHub PR diff is incomplete: file or line counts do not match PR metadata')
+        if any(row[:2] == [b'0', b'0'] and not metadata_only(patch) for row, patch in zip(rows, patches)):
+            raise Failed('GitHub PR diff is incomplete: file content changes are missing')
+    try:
+        diff = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Failed('GitHub PR diff contains non-UTF-8 text') from None
+    return diff, {'source': 'github-pr-diff', 'sha256': hashlib.sha256(raw).hexdigest(),
+                  **dict(zip(fields, counts))}
 
 
 def schema():
@@ -189,7 +266,7 @@ def evaluate(args, cwd, scratch, env, report, git_dir):
         report['status'] = 'pr-ended'
         return
 
-    head, base = current['prHead'], current['prBaseTip']
+    head = current['prHead']
     review_args = [*common, '--reviewers', args.reviewers, '--auto-run', args.auto_run]
     harvest = facts(SCRIPTS / 'harvest.py', review_args, cwd, env)
     if harvest['headSha'] != head:
@@ -229,14 +306,10 @@ def evaluate(args, cwd, scratch, env, report, git_dir):
                 report['status'] = 'stale'
                 return
 
-        merge_base = run(['git', 'merge-base', base, head], cwd, env).strip()
-        if not FULL_SHA.fullmatch(merge_base):
-            raise Failed('the local PR merge base is unreadable')
-        diff = run(['git', 'diff', '--no-ext-diff', '--no-textconv', merge_base, head, '--'], cwd, env)
-        report['mergeBase'] = merge_base
+        diff, report['diffEvidence'] = pr_diff(args, current, cwd, scratch, env)
         expected = {'comments': [str(c['commentId']) for c in harvest['comments']], 'checks': failing}
         result = judge(scratch, {
-            'pin': {k: report[k] for k in ('head', 'base', 'baseTip', 'mergeBase', 'harvestFingerprint')},
+            'pin': {k: report[k] for k in ('head', 'base', 'baseTip', 'diffEvidence', 'harvestFingerprint')},
             'comments': [{**c, 'id': str(c['commentId'])} for c in harvest['comments']],
             'inventory': inventory, 'failures': details, 'diff': diff,
             'coverage': EVIDENCE_COVERAGE,
@@ -254,6 +327,10 @@ def evaluate(args, cwd, scratch, env, report, git_dir):
         return
     if snapshot(facts(CI, inventory_args, cwd, env, CONTRACT)) != snapshot(inventory):
         report.update(status='stale', reason='PR CI inventory changed')
+        return
+    _, after_diff = pr_diff(args, current, cwd, scratch, env)
+    if after_diff != report['diffEvidence']:
+        report.update(status='stale', reason='PR diff evidence changed')
         return
     result['checks'].extend(
         {'id': f'ci-inventory:{position}', 'verdict': 'unclassified',
@@ -290,6 +367,8 @@ def main(argv=None):
             scratch = Path(path)
             env.update(TMPDIR=path, TEMP=path, TMP=path)
             evaluate(args, cwd, scratch, env, report, git_dir)
+    except Stale as e:
+        report.update(status='stale', reason=str(e))
     except (Failed, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         report.update(status='evaluation-failed', error=str(e))
     print(json.dumps(report))

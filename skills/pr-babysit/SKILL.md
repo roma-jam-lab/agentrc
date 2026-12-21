@@ -97,8 +97,10 @@ before launching the workflow or reading its argument errors.
 
 From an existing clean checkout of the PR head, use its project's reviewer
 list and the subset that auto-runs. Pass an empty reviewer list when the
-project uses no review bots. The base branch tip must already be available
-locally. Use a trusted installation of this skill.
+project uses no review bots. Use a trusted installation of this skill.
+GitHub provides the PR diff, so the recorded base and live base tip need
+not exist in the local checkout. The evaluator never fetches commits or
+modifies the target repository.
 
 ```bash
 python3 <skill-directory>/scripts/evaluate.py --repo OWNER/NAME --pr N \
@@ -106,7 +108,8 @@ python3 <skill-directory>/scripts/evaluate.py --repo OWNER/NAME --pr N \
 ```
 
 Repeat `--ignore-check NAME` for check names the project tracks separately
-from CI. The collectors use the caller's `gh` authentication for reads.
+from CI. Requires GitHub CLI (`gh`) 2.97.0 or later for diff collection.
+The collectors use the caller's `gh` authentication for reads.
 The judge reuses the saved Codex CLI sign-in from `CODEX_HOME` (default
 `~/.codex`) with access to the desktop keyring. Run `codex login` to sign in
 with ChatGPT. The session ignores user configuration and runs from private scratch with a fresh home,
@@ -115,8 +118,16 @@ or configured connectors. Only the CLI's model inference transport needs
 network access. CI judgment uses collected diagnostics and comparisons.
 
 The command prints one JSON report with the PR head, GitHub's recorded base,
-the live base tip, and the merge base used for the diff. A changed pin,
-review snapshot, or CI inventory discards the judgment and returns `stale`,
-even when the head commit is unchanged. A trusted human's waiting comment
+the live base tip, and `diffEvidence` with the GitHub PR diff's source,
+SHA-256 digest and changed-file, addition and deletion counts. GitHub's raw
+PR diff is retrieved using its pull request REST endpoint and validated
+against the PR's change counts. An unavailable, malformed or incomplete
+diff, binary changes without textual evidence, or non-UTF-8 diff text
+stops evaluation with an explicit error. An empty diff is accepted only
+when GitHub reports zero changed files, additions and deletions. The diff
+and complete judge input are each limited to 256 KiB; oversized evidence
+fails without truncation. A changed pin, review snapshot, CI inventory or
+diff discards the judgment and returns `stale`, even when the head commit
+is unchanged. A trusted human's waiting comment
 returns `human-review-pending` before model judgment. Exit 2 means the
 evaluation failed or became stale. The report is for human review.
