@@ -108,7 +108,8 @@ python3 <skill-directory>/scripts/evaluate.py --repo OWNER/NAME --pr N \
 ```
 
 Repeat `--ignore-check NAME` for check names the project tracks separately
-from CI. The collectors use the caller's `gh` authentication for reads.
+from CI. Requires GitHub CLI (`gh`) 2.97.0 or later for diff collection.
+The collectors use the caller's `gh` authentication for reads.
 The judge reuses the saved Codex CLI sign-in from `CODEX_HOME` (default
 `~/.codex`) with access to the desktop keyring. Run `codex login` to sign in
 with ChatGPT. The session ignores user configuration and runs from private scratch with a fresh home,
