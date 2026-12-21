@@ -131,3 +131,69 @@ diff discards the judgment and returns `stale`, even when the head commit
 is unchanged. A trusted human's waiting comment
 returns `human-review-pending` before model judgment. Exit 2 means the
 evaluation failed or became stale. The report is for human review.
+
+## Repair planning
+
+Use `evaluate.py` as the evidence source for a read-only planning step. The
+planner proposes actions for the evaluated snapshot and records the reason for
+each action. Evaluation remains a judgment of the evidence. A valid finding
+still needs a justified correction before it qualifies for repair.
+
+| Action         | When to propose it |
+|----------------|---|
+| `fix`          | A verified defect has a justified, in-scope correction and a concrete verification method. |
+| `investigate`  | Evidence, root cause, correction or verification is insufficient. Name the missing evidence and how to obtain it. |
+| `human-decision` | The correction requires an architectural or policy choice reserved for the maintainer. Explain the decision and alternatives. |
+| `ignore`       | The finding is invalid, stale, already addressed or otherwise non-actionable. Record why. |
+| `wait`         | Review or CI results are unavailable. Identify the pending result and when to evaluate again. |
+
+For an `evaluated` report, consider every comment and check verdict:
+
+- `valid` and `real` are candidates for `fix` only when the evidence establishes
+  the defect and supports a correction. Choose `investigate` when the correction
+  is uncertain, `human-decision` for architectural choices, or `ignore` for a
+  verified but non-actionable finding, with the reason recorded.
+- `unclear`, `mixed` and `unclassified` require `investigate` unless the missing
+  evidence is already pending, in which case use `wait`. For `mixed`, identify
+  the individual claims before proposing a correction.
+- `invalid`, `stale` and `no-finding` normally lead to `ignore`.
+- `infrastructure` requires a decision about CI recovery. Investigate when the
+  recovery is uncertain, wait when another attempt is pending, or ignore only
+  with evidence that the finding is non-actionable.
+
+Group findings by the same verified root cause and affected behavior, including
+CI failures that corroborate reviewer findings. Preserve every original comment
+ID and full check ID with its verdict and evidence. Give each group one proposed
+repair, rationale and verification method. Similar wording or a shared file
+alone is insufficient to establish duplication. If evidence conflicts, retain
+it and investigate the group before proposing a fix. For a comment covering
+multiple defects, retain its ID against each applicable group and identify which
+claim each group addresses.
+
+Each proposed plan carries the report's repository, PR, head, base, base tip,
+review fingerprint and diff evidence digest. Every evaluated ID is accounted
+for, and pending bot and CI states produce separate wait entries as needed.
+The planner consumes the evaluator's summary and verdict evidence along with
+the pinned review and CI evidence when available. The report alone does not
+contain the full diff, original comments or diagnostic logs. Where those are
+necessary to justify an action, propose investigation and obtain them through
+read-only collection for the same snapshot.
+
+A report with `human-review-pending` produces a `human-decision` for the waiting
+human comments and blocks repair planning until they are settled. A `stale` or
+`evaluation-failed` report produces `wait` when fresh evidence can be collected,
+or `investigate` when collection itself requires diagnosis. A `pr-ended` report
+ends planning. Re-evaluate after any change to the pin, review snapshot or CI
+inventory before using a plan. The plan is advisory and does not authorize edits,
+replies, CI reruns, commits, pushes or merges.
+
+### Current evaluator scenario
+
+The fixture in `tests/test_pr_babysit_evaluate.py` reports comment `12` as
+`unclear` with evidence `Diff omits x`, and the linked CI check as `real` with
+`Test x failed`. Both warrant `investigate`: inspect the missing code context
+for the comment, and obtain the failing test's diagnostics and causal path for
+the CI check. The real failure alone does not establish a justified correction.
+Group the two only if subsequent evidence demonstrates the same underlying
+defect. Linkless failed or cancelled checks (`ci-inventory:N`) are likewise
+`investigate` entries because their execution evidence is missing.
